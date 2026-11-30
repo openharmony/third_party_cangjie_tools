@@ -7,6 +7,7 @@
 # The Cangjie API is in Beta. For details on its capabilities and limitations, please refer to the README file.
 
 set(UNIT_TESTS_SRC
+        common/ExpectedResultTest.cpp
         json-rpc/ProtocolTest.cpp
         languageserver/capabilities/fileRefactor/FileMoveTest.cpp
         languageserver/capabilities/fileRefactor/FileRefactorTest.cpp
@@ -20,6 +21,7 @@ set(UNIT_TESTS_SRC
         languageserver/capabilities/refactor/IntroduceParameterTest.cpp
         languageserver/capabilities/refactor/RefactorTweakMetadataTest.cpp
         languageserver/capabilities/semanticHighlight/SemanticHighlightImplTest.cpp
+        languageserver/capabilities/diagnostic/InternalImportDiagTest.cpp
         languageserver/common/BasicHelperTest.cpp
         languageserver/common/FindDeclUsageTest.cpp
         languageserver/common/ItemResolverUtilTest.cpp

@@ -317,7 +317,7 @@ public:
     };
     // LCOV_EXCL_STOP
     std::set<Ptr<Cangjie::AST::ExtendDecl> >
-    GetExtendDecls(const std::variant<Ptr<Cangjie::AST::Ty>, Ptr<Cangjie::AST::InheritableDecl> > &type,
+    GetExtendDecls(const std::variant<Cangjie::AST::ModalTy, Ptr<Cangjie::AST::InheritableDecl> > &type,
                    const std::string& packageName)
     {
         if (!pLRUCache) { return {}; }
@@ -331,7 +331,7 @@ public:
     };
 
     std::vector<Ptr<Cangjie::AST::Decl> >
-    GetAllVisibleExtendMembers(const std::variant<Ptr<Cangjie::AST::Ty>, Ptr<Cangjie::AST::InheritableDecl> > &type,
+    GetAllVisibleExtendMembers(const std::variant<Cangjie::AST::ModalTy, Ptr<Cangjie::AST::InheritableDecl> > &type,
                    const std::string& packageName, const AST::File& curFile)
     {
         if (!pLRUCache) { return {}; }
@@ -411,6 +411,9 @@ public:
     std::vector<std::string> GetMacroLibs() const;
 
     std::string GetCjc() const;
+
+    // Get compat version passed by plugins through initializationOptions, empty means unspecified
+    std::string GetCompatVersion() const;
 
     // Set condition compile to cangjie compiler
     std::unordered_map<std::string, std::string> GetConditionCompile(const std::string& packageName,
@@ -667,6 +670,8 @@ private:
 
     void ClearCacheForDelete(const std::string &fullPkgName, const std::string &dirPath, bool isInModule);
 
+    void RefreshParentPackageAfterDelete(const std::string &deletedPackagePath);
+
     bool UpdateDependencies(std::string &fullPkgName, const std::unique_ptr<LSPCompilerInstance> &ci);
 
     bool ParseAndUpdateNotInSrcDep(const std::string &dirPath, const std::unique_ptr<LSPCompilerInstance> &newCI);
@@ -706,6 +711,7 @@ private:
     std::string stdLibPath;
     std::string cangjiePath;
     std::string cjcPath;
+    std::string compatVersion;
     std::string workspace;
     static CompilerCangjieProject *instance;
     Callbacks *callback = nullptr;

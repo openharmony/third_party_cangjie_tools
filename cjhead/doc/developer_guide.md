@@ -83,6 +83,25 @@ cjhead/
 
 - 宏展开的函数
 
+### Local Mode 适配
+
+用户可见的导出规则见[用户指南](user_guide.md)。`--enable-local-mode` 只传给前端的 `globalOptions.enableLocalMode`，控制能否解析 local 语法，不影响声明过滤；构建时须使用支持 local mode 的配套编译器头文件和前端库。
+
+声明过滤由 `HeadFileVisitor.cpp` 中的 `IsLocalOnlyDeclaration()` 统一判定，命中的声明从输出用的声明数组中删除，涵盖顶层声明、各类成员、enum 构造器及宏展开声明。判定只看声明签名，规则如下：
+
+| 判定依据 | AST 位置 |
+|---|---|
+| 类型节点的模式为 `@ local!` / `@ local?`，即 `Type::modal.Local()` 为 `ASTMode::FULL` / `ASTMode::HALF` | 参数类型、返回类型 `FuncBody::retType`、变量和属性类型、类型别名目标、`InheritableDecl::inheritedTypes`、`ExtendDecl::extendedType`、`GenericConstraint::upperBounds`，并递归检查其中嵌套的类型节点（如函数类型的参数和返回类型） |
+| 显式 `this` 的模式为 `@ local!` / `@ local?` | `FuncParamList::thisParam->modal` |
+| `exclave` 修饰 | `FuncDecl::modifiers` 中的 `TokenKind::EXCLAVE` |
+| 语义类型的模式为 `Mode::FULL` / `Mode::HALF` | `FuncDecl`、`VarDeclAbstract` 的 `GetTy()`，沿 `typeArgs` 递归；用于覆盖推断的返回类型和类型别名展开 |
+
+以下内容不参与判定：函数体 `FuncBody::body`、名义类型所引用声明的成员、`Ref` 等引用指向的目标声明。前者避免误删只在实现中使用 local 的 API，后两者避免跨文件访问已被剪枝的声明。未写模式的类型（`ASTMode::NONE`，等价于 `@ ~local`）、显式写 `@ ~local` 的类型（`ASTMode::NOT`）及 `demode` 修饰符不触发过滤。
+
+按模态类型的语言规则，模式只能出现在变量、函数参数和返回值、函数类型以及属性的类型中，其他需要类型的位置只能写数据类型。类型别名目标、enum 构造器参数、extend 的被扩展类型、实例成员变量、泛型实参等位置标注 `@ local!` / `@ local?` 会被编译器拒绝，全局变量和静态成员变量自身只能采用 `@ ~local`（函数类型内部的参数和返回类型除外），cjhead 无需单独处理。父类型和泛型约束上界中的模式目前仍能通过编译，因此保留对 `inheritedTypes` 和 `upperBounds` 的检查。
+
+formatter 输出时不保留模式标注、显式 `this` 和 `exclave`，因此 local 专属声明必须删除，否则会以普通签名输出，并与同名的普通重载重复。
+
 ## 编译构建
 
 ### 基于源代码构建

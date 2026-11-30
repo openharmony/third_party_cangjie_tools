@@ -14,7 +14,9 @@
 #include <utility>
 #include <vector>
 #include "CjoManager.h"
+#include "capabilities/diagnostic/InternalImportDiag.h"
 #include "capabilities/diagnostic/UnusedSymbolDiag.h"
+#include "cangjie/Basic/Version.h"
 #include "cangjie/Frontend/CompilerInstance.h"
 #include "cangjie/Option/Option.h"
 #include "cangjie/Utils/FileUtil.h"
@@ -40,6 +42,16 @@ using namespace Cangjie::Utils;
 using namespace Cangjie::Modules;
 
 namespace {
+bool HasSubPackages(const std::string &pkgPath)
+{
+    for (const auto &dir : GetDirectories(pkgPath)) {
+        if (!GetAllFilesUnderCurrentPath(dir.path, CANGJIE_FILE_EXTENSION()).empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 enum class PkgRelation { NONE, CHILD, SAME_MODULE };
 PkgRelation GetPkgRelation(const std::string &srcFullPackageName, const std::string &targetFullPackageName)
 {
@@ -153,6 +165,17 @@ PkgInfo::PkgInfo(const std::string &pkgPath,
                                                                GetConditionCompile(targetPackageName, moduleName);
         compilerInvocation->globalOptions.passedWhenCfgPaths = CompilerCangjieProject::GetInstance()->
                                                                GetConditionCompilePaths();
+        const auto &compatVersion = CompilerCangjieProject::GetInstance()->GetCompatVersion();
+        if (!compatVersion.empty()) {
+            // --compat-version accepts exactly "major.minor" (see ParseCompatVersion in the compiler).
+            const auto compatVersionInfo = ParseVersion(compatVersion, false, false);
+            if (compatVersionInfo.isValid) {
+                compilerInvocation->globalOptions.SetCompatVersion(compatVersionInfo);
+            } else {
+                Logger::Instance().LogMessage(MessageType::MSG_WARNING,
+                    "Invalid compatVersionOption \"" + compatVersion + "\" from initializationOptions, ignored.");
+            }
+        }
 #ifdef _WIN32
         compilerInvocation->globalOptions.target.os = Cangjie::Triple::OSType::WINDOWS;
 #elif __linux__
@@ -165,16 +188,7 @@ PkgInfo::PkgInfo(const std::string &pkgPath,
         compilerInvocation->globalOptions.enableMacroInLSP = true;
         compilerInvocation->globalOptions.macroLib = CompilerCangjieProject::GetInstance()->GetMacroLibs();
         compilerInvocation->globalOptions.executablePath = CompilerCangjieProject::GetInstance()->GetCjc();
-        auto dirs = GetDirectories(pkgPath);
-        bool hasSubPkg = false;
-        for (auto &dir : dirs) {
-            auto files = GetAllFilesUnderCurrentPath(dir.path, CANGJIE_FILE_EXTENSION());
-            if (!files.empty()) {
-                hasSubPkg = true;
-                break;
-            }
-        }
-        compilerInvocation->globalOptions.noSubPkg = !hasSubPkg;
+        compilerInvocation->globalOptions.noSubPkg = !HasSubPackages(pkgPath);
         pkgType = packageType;
         if (packageType == PkgType::COMMON) {
             sourceSetName = "common";
@@ -266,6 +280,62 @@ void CompilerCangjieProject::IncrementForFileDelete(const std::string &fileName)
     }
     if (package->files.empty()) {
         ClearCacheForDelete(fullPkgName, isInModule ? dirPath : notInSrcCacheKey, isInModule);
+        if (isInModule) {
+            RefreshParentPackageAfterDelete(dirPath);
+        }
+    }
+}
+
+void CompilerCangjieProject::RefreshParentPackageAfterDelete(const std::string &deletedPackagePath)
+{
+    const auto parentPath = Normalize(GetDirPath(deletedPackagePath));
+    const auto parent = pathToFullPkgName.find(parentPath);
+    if (parent == pathToFullPkgName.end()) {
+        return;
+    }
+    const auto parentPkgName = parent->second;
+    const auto pkg = pkgInfoMap.find(parentPkgName);
+    if (pkg == pkgInfoMap.end()) {
+        return;
+    }
+    auto &pkgInfo = *pkg->second;
+    const bool noSubPkg = !HasSubPackages(parentPath);
+    if (pkgInfo.compilerInvocation->globalOptions.noSubPkg == noSubPkg) {
+        return;
+    }
+
+    // Keep future compilations consistent without invalidating the parent's semantic/CJO cache.
+    pkgInfo.compilerInvocation->globalOptions.noSubPkg = noSubPkg;
+    if (!pLRUCache->HasCache(parentPkgName) || cjoManager->GetStatus(parentPkgName) != DataStatus::FRESH) {
+        return;
+    }
+    auto &ci = pLRUCache->Get(parentPkgName);
+    if (!ci || !ci->importManager) {
+        return;
+    }
+    const auto packages = ci->GetSourcePackages();
+    if (packages.empty() || !packages.front()) {
+        return;
+    }
+
+    std::vector<std::string> files;
+    {
+        std::lock_guard<std::mutex> lock(pkgInfo.pkgInfoMutex);
+        for (const auto &file : pkgInfo.bufferCache) {
+            // Do not publish positions from a stale AST or files removed by a directory deletion.
+            if (!FileExist(file.first) || callback->NeedReParser(file.first)) {
+                return;
+            }
+            files.push_back(file.first);
+        }
+    }
+    if (files.empty()) {
+        return;
+    }
+
+    InternalImportDiag::Refresh(*packages.front(), *ci->importManager, ci->diag, *callback, noSubPkg);
+    for (const auto &file : files) {
+        EmitDiagsOfFile(file);
     }
 }
 
@@ -412,6 +482,10 @@ void CompilerCangjieProject::ClearDiagnosticsForPkg(const PkgInfo &pkgInfo)
 {
     for (const auto &file : pkgInfo.bufferCache) {
         callback->RemoveDiagOfCurFile(file.first);
+        if (isSingleFileMode) {
+            // Single-file compilation skips BuildIndex, so invalidate unused analysis with its diagnostics.
+            (void)unusedSymbolsAnalyzedFileSet.erase(FileStore::NormalizePath(file.first));
+        }
     }
     if (FileUtil::GetFileExtension(pkgInfo.packagePath) == CANGJIE_FILE_EXTENSION()) {
         return;
@@ -1886,6 +1960,10 @@ bool CompilerCangjieProject::Compiler(const std::string &moduleUri,
     modulesHome = ::ark::GetModulesHome(modulesHomeOption, environment.cangjieHome);
     stdLibPath = stdLibPathOption;
     cangjiePath = environment.cangjiePath;
+    // get compat version from initializationOptions, empty means the compiler default behavior
+    if (initializationOptions.contains(COMPAT_VERSION_OPTION())) {
+        compatVersion = initializationOptions.value(COMPAT_VERSION_OPTION(), "");
+    }
 
     // init moduleManger
     nlohmann::json multiModuleOption = nullptr;
@@ -2584,6 +2662,11 @@ std::vector<std::string> CompilerCangjieProject::GetMacroLibs() const
 std::string CompilerCangjieProject::GetCjc() const
 {
     return cjcPath;
+}
+
+std::string CompilerCangjieProject::GetCompatVersion() const
+{
+    return compatVersion;
 }
 
 std::unordered_map<std::string, std::string> CompilerCangjieProject::GetConditionCompile(

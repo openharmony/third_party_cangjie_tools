@@ -52,6 +52,18 @@ auto CollectImportIdMap(const Ptr<File> &file)
     }
     return idToFullIdMap;
 }
+
+bool IsInStaticScope(const ASTContext &context, std::string scope)
+{
+    while (!scope.empty() && scope != TOPLEVEL_SCOPE_NAME) {
+        auto symbol = ScopeManagerApi::GetScopeGate(context, ScopeManagerApi::GetScopeGateName(scope));
+        if (symbol && symbol->node && symbol->node->TestAttr(Attribute::STATIC)) {
+            return true;
+        }
+        scope = ScopeManagerApi::GetParentScopeName(scope);
+    }
+    return false;
+}
 }
 
 namespace ark {
@@ -132,7 +144,6 @@ void DotCompleterByParse::Complete(const ArkAST &input,
 void DotCompleterByParse::FuzzyDotComplete(const ArkAST &input, const Position &pos,
                                            const std::string &prefix, CompletionEnv &env)
 {
-    Ptr<Expr> expr;
     Ptr<Decl> topDecl = FindTopDecl(input, prefix, env, pos);
     inIfAvailable = CheckInIfAvailable(topDecl, pos);
     if (inIfAvailable) {
@@ -145,11 +156,24 @@ void DotCompleterByParse::FuzzyDotComplete(const ArkAST &input, const Position &
         env.OutputResult(result);
         return;
     }
-    OwnedPtr<Expr> invocationEx;
-    FindExprInTopDecl(topDecl, expr, input, pos, invocationEx);
+    auto receiver = FindDotReceiver(topDecl, input, pos);
+    auto expr = receiver.expr;
     if (!expr) {
         env.OutputResult(result);
         return;
+    }
+    // The parse-side scope walk can stop at the string literal. Resolve the scope at `this` in the semantic cache.
+    if (auto ref = receiver.inInterpolation ? DynamicCast<RefExpr *>(expr.get()) : nullptr; ref && ref->isThis) {
+        if (scopeName == TOPLEVEL_SCOPE_NAME) {
+            auto receiverScope = QueryByPos(expr, pos);
+            if (!receiverScope.empty()) {
+                scopeName = std::move(receiverScope);
+            }
+        }
+        if (IsInStaticScope(*context, scopeName)) {
+            env.OutputResult(result);
+            return;
+        }
     }
     if (expr->astKind == ASTKind::PRIMITIVE_TYPE_EXPR) {
         env.SetValue(FILTER::IS_STATIC, true);
@@ -338,7 +362,7 @@ void DotCompleterByParse::CompleteByReferenceTarget(const Position &pos, const s
 }
 
 void DotCompleterByParse::GetTyFromMacroCallNodes(Ptr<Expr> expr, std::unique_ptr<ArkAST> arkAst,
-    Ptr<Ty> &ty, Ptr<NameReferenceExpr> &resExpr)
+    DataTy &ty, Ptr<NameReferenceExpr> &resExpr)
 {
     Ptr<NameReferenceExpr> semaCacheExpr;
     auto macroCallNodes = &arkAst->file->originalMacroCallNodes;
@@ -371,7 +395,7 @@ void DotCompleterByParse::GetTyFromMacroCallNodes(Ptr<Expr> expr, std::unique_pt
     auto searchTy = [&ty, &macroBeginPos, &maNextTokenPos, &resExpr](auto node) {
         if (auto ma = dynamic_cast<NameReferenceExpr *>(node.get())) {
             if (ma->begin == macroBeginPos && (maNextTokenPos.IsZero() || ma->end <= maNextTokenPos)) {
-                ty = ma->GetTy();
+                ty = ma->DataTy();
                 resExpr = ma;
                 return VisitAction::STOP_NOW;
             }
@@ -420,20 +444,20 @@ void DotCompleterByParse::CompleteCandidate(const Position &pos, const std::stri
                 isEnumCtor = true;
                 env.SetValue(FILTER::IS_STATIC, false);
             }
-            Ptr<Ty> ty = decl->GetTy();
+            DataTy ty = decl->DataTy();
             auto vd = DynamicCast<VarDecl *>(decl);
             if (vd && vd->type) {
-                ty = vd->type->GetTy();
+                ty = vd->type->DataTy();
             }
             CompleteFromType(decl->identifier, pos, ty, env);
         }
     } else {
         for (auto &ty : declOrTy.tys) {
             if (ty->kind == TypeKind::TYPE_ENUM) {
-                isEnumCtor = IsEnumCtorTy(prefix, ty);
+                isEnumCtor = IsEnumCtorTy(prefix, ty.get());
             }
             const std::string identifier = prefix == "this" || prefix == "super" ? prefix : "";
-            CompleteFromType(identifier, pos, ty, env);
+            CompleteFromType(identifier, pos, ty.get(), env);
         }
     }
     env.OutputResult(result);
@@ -1114,13 +1138,13 @@ void DotCompleterByParse::InitMap() const
     DotMatcher::GetInstance().RegFunc(ASTKind::IF_AVAILABLE_EXPR, &ark::DotCompleterByParse::FindIfAvailableExpr);
 }
 
-void DotCompleterByParse::AddExtendDeclFromIndex(Ptr<Ty> extendTy, CompletionEnv &env) const
+void DotCompleterByParse::AddExtendDeclFromIndex(DataTy extendTy, CompletionEnv &env) const
 {
-    std::vector<Ptr<Ty>> extendTys = {extendTy};
+    std::vector<DataTy> extendTys = {extendTy};
     AddExtendDeclFromIndexBatch(extendTys, env);
 }
 
-void DotCompleterByParse::AddExtendVisibleMembers(const std::vector<Ptr<Ty>> &extendTys,
+void DotCompleterByParse::AddExtendVisibleMembers(const std::vector<DataTy> &extendTys,
     CompletionEnv &env,
     ArkAST *ast,
     std::unordered_set<lsp::SymbolID> &ids,
@@ -1140,7 +1164,8 @@ void DotCompleterByParse::AddExtendVisibleMembers(const std::vector<Ptr<Ty>> &ex
 
     for (auto extendTy : extendTys) {
         auto extendMembers =
-            CompilerCangjieProject::GetInstance()->GetAllVisibleExtendMembers(extendTy, packageNameForPath, *ast->file);
+            CompilerCangjieProject::GetInstance()->GetAllVisibleExtendMembers(
+                {extendTy}, packageNameForPath, *ast->file);
         auto decl = Ty::GetDeclPtrOfTy(extendTy);
         if (!decl && !extendTy->IsPrimitive()) {
             continue;
@@ -1174,7 +1199,7 @@ void DotCompleterByParse::AddExtendVisibleMembers(const std::vector<Ptr<Ty>> &ex
     }
 }
 
-void DotCompleterByParse::AddExtendDeclFromIndexBatch(const std::vector<Ptr<Ty>> &extendTys, CompletionEnv &env) const
+void DotCompleterByParse::AddExtendDeclFromIndexBatch(const std::vector<DataTy> &extendTys, CompletionEnv &env) const
 {
     if (extendTys.empty()) {
         return;
@@ -1301,7 +1326,7 @@ void DotCompleterByParse::CompleteFromType(const std::string &identifier,
         if (!aliasDecl || !aliasDecl->type) {
             return;
         }
-        CompleteFromType(identifier, pos, aliasDecl->type->GetTy(), env);
+        CompleteFromType(identifier, pos, aliasDecl->type->GetTy().get(), env);
     } else if (typeid(*type) == typeid(GenericsTy)) {
         auto genericsDecl = dynamic_cast<GenericsTy *>(type)->upperBounds;
         for (auto ty : genericsDecl) {
@@ -1318,7 +1343,7 @@ void DotCompleterByParse::CompleteFromType(const std::string &identifier,
     }
 }
 
-void DotCompleterByParse::CompleteClassDecl(Ptr<Ty> ty, const Cangjie::Position &pos,
+void DotCompleterByParse::CompleteClassDecl(DataTy ty, const Cangjie::Position &pos,
                                             CompletionEnv &env, bool isSuperOrThis) const
 {
     auto classDecl = DynamicCast<ClassDecl>(Ty::GetDeclPtrOfTy(ty));
@@ -1350,7 +1375,7 @@ void DotCompleterByParse::CompleteClassDecl(Ptr<Ty> ty, const Cangjie::Position 
     if (ark::Is<ClassDecl>(classDecl->GetSuperClassDecl().get())) {
         auto superClass = classDecl->GetSuperClassDecl();
         env.SetValue(FILTER::IS_SUPER, true);
-        CompleteClassDecl(superClass->GetTy(), pos, env, isSuperOrThis);
+        CompleteClassDecl(superClass->GetTy().Ty(), pos, env, isSuperOrThis);
     }
 }
 
@@ -1377,12 +1402,12 @@ void DotCompleterByParse::CompleteSuperInterface(Ptr<const InterfaceDecl> interf
         }
         auto refType = dynamic_cast<RefType*>(inheritedType.get().get());
         if (Cangjie::Is<InterfaceTy>(refType->GetTy().get()) && !IsHiddenDecl(refType->ref.target)) {
-            CompleteFromType("", pos, refType->GetTy(), env);
+            CompleteFromType("", pos, refType->GetTy().get(), env);
         }
     }
 }
 
-void DotCompleterByParse::CompleteEnumDecl(Ptr<Ty> ty, const Cangjie::Position &pos, CompletionEnv &env) const
+void DotCompleterByParse::CompleteEnumDecl(DataTy ty, const Cangjie::Position &pos, CompletionEnv &env) const
 {
     // TD: Enum Type will be written later.
     auto enumDecl = DynamicCast<EnumDecl>(Ty::GetDeclPtrOfTy(ty));
@@ -1427,7 +1452,7 @@ void DotCompleterByParse::CompleteEnumInterface(Ptr<EnumDecl> enumDecl, const Po
     }
 }
 // LCOV_EXCL_STOP
-void DotCompleterByParse::CompleteStructDecl(Ptr<Ty> ty, const Cangjie::Position &pos, CompletionEnv &env) const
+void DotCompleterByParse::CompleteStructDecl(DataTy ty, const Cangjie::Position &pos, CompletionEnv &env) const
 {
     // TD: Struct Type will be written later.
     auto structDecl = dynamic_cast<StructTy *>(ty.get())->decl;
@@ -1464,7 +1489,7 @@ void DotCompleterByParse::CompleteBuiltInType(Ty *type, CompletionEnv &env) cons
         return;
     }
     auto extendDecls = CompilerCangjieProject::GetInstance()->GetAllVisibleExtendMembers(
-        type, packageNameForPath, *ast->file);
+        Cangjie::AST::ModalTy{Cangjie::AST::DataTy{type}}, packageNameForPath, *ast->file);
     for (auto &decl : extendDecls) {
         if (!syscap.CheckSysCap(decl) || IsHiddenDecl(decl) || IsHiddenDecl(decl->outerDecl)) {
             return;
@@ -1486,7 +1511,7 @@ void DotCompleterByParse::CompleteBuiltInType(Ty *type, CompletionEnv &env) cons
 
     if (type->IsIdeal()) {
         auto kinds = GetIdealTypesByKind(type->kind);
-        std::vector<Ptr<Ty>> extendTys;
+        std::vector<DataTy> extendTys;
         for (auto kind: kinds) {
             auto primitivety = TypeManager::GetPrimitiveTy(kind);
             extendTys.push_back(primitivety);
@@ -1578,38 +1603,45 @@ bool DotCompleterByParse::CompleteEmptyPrefix(Ptr<Expr> expr, CompletionEnv &env
     return false;
 }
 
-void DotCompleterByParse::FindExprInTopDecl(Ptr<Decl> topDecl, Ptr<Expr>& expr, const ArkAST &input,
-    const Position &pos, OwnedPtr<Expr> &invocationEx)
+DotCompleterByParse::DotReceiver DotCompleterByParse::FindDotReceiver(Ptr<Decl> topDecl, const ArkAST &input,
+    const Position &pos)
 {
-    WalkForMemberAccess(topDecl, expr, input, pos, invocationEx);
-    if (inIfAvailable && !expr) {
-        WalkForIfAvailable(topDecl, expr, input, pos);
-    }
-}
-
-void DotCompleterByParse::WalkForMemberAccess(Ptr<Decl> topDecl, Ptr<Expr>& expr, const ArkAST &input,
-                        const Position &pos, OwnedPtr<Expr> &invocationEx)
-{
-    Walker(topDecl, [&](auto node) {
-        if (auto ma = dynamic_cast<MemberAccess *>(node.get())) {
-            if (ma->dotPos.line == pos.line && ma->dotPos.column == pos.column - 1) {
-                expr = ma->baseExpr.get();
-                return VisitAction::STOP_NOW;
-            }
+    DotReceiver receiver;
+    unsigned interpolationDepth = 0;
+    auto matchDot = [&receiver, &interpolationDepth, &pos](const MemberAccess &access) {
+        if (access.dotPos.line != pos.line || access.dotPos.column != pos.column - 1) {
+            return false;
+        }
+        receiver.expr = access.baseExpr.get();
+        receiver.inInterpolation = interpolationDepth != 0;
+        return true;
+    };
+    Walker(topDecl, [&interpolationDepth, &matchDot, &input, &receiver](auto node) {
+        if (node->astKind == ASTKind::INTERPOLATION_EXPR) {
+            ++interpolationDepth;
+        }
+        if (auto ma = DynamicCast<MemberAccess *>(node.get()); ma && matchDot(*ma)) {
+            return VisitAction::STOP_NOW;
         }
         if (auto inv = node->GetInvocation()) {
             OwnedPtr<Expr> ex = Parser(inv->args, input.diag, *input.sourceManager).ParseExpr();
             AddCurFile(*ex, node->curFile);
-            if (auto ma = DynamicCast<MemberAccess *>(ex.get())) {
-                if (ma->dotPos.line == pos.line && ma->dotPos.column == pos.column - 1) {
-                    expr = ma->baseExpr.get();
-                    invocationEx = std::move(ex);
-                    return VisitAction::STOP_NOW;
-                }
+            if (auto ma = DynamicCast<MemberAccess *>(ex.get()); ma && matchDot(*ma)) {
+                receiver.parsedInvocation = std::move(ex);
+                return VisitAction::STOP_NOW;
             }
         }
         return VisitAction::WALK_CHILDREN;
+    }, [&interpolationDepth](auto node) {
+        if (node->astKind == ASTKind::INTERPOLATION_EXPR) {
+            --interpolationDepth;
+        }
+        return VisitAction::KEEP_DECISION;
     }).Walk();
+    if (inIfAvailable && !receiver.expr) {
+        WalkForIfAvailable(topDecl, receiver.expr, input, pos);
+    }
+    return receiver;
 }
 // LCOV_EXCL_START
 void DotCompleterByParse::WalkForIfAvailable(Ptr<Decl> topDecl, Ptr<Expr>& expr, const ArkAST &input,

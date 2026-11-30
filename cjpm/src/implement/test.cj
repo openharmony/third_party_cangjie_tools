@@ -17,7 +17,7 @@ import std.env.getVariables
 import stdx.encoding.json.*
 import stdx.serialization.serialization.*
 import cjpm.config.*
-import cjpm.util.{Result, PackageFqName}
+import cjpm.util.{Result, PackageFqName, unorderedHash}
 
 var dependencyMap: HashMap<String, HashSet<String>> = HashMap<String, HashSet<String>>()
 @When[os == "Windows"]
@@ -524,27 +524,26 @@ func appendLinkOption(option: String): Array<String> {
     return []
 }
 
-// Collect bin-dependencies link options for cjpm test (native + cross bin deps).
-func appendBinOptionForTest(res: ModuleResolve, requires: HashSet<String>, isLto: Bool): ArrayList<String> {
+// Collect bin-dependencies link options for cjpm test.
+// A test binary is linked for exactly one platform: cross-compiled tests must use the
+// target-platform table, every other test the host-platform table. There is no fallback
+// across the two tables, mirroring the choice made for regular compile/link tasks.
+func appendBinOptionForTest(res: ModuleResolve, requires: HashSet<String>, isLto: Bool,
+    isCrossCompile: Bool): ArrayList<String> {
+    let binDeps = if (isCrossCompile) { res.crossBinDeps } else { res.binDeps }
     let binOptions = ArrayList<String>()
-
-    func appendBinDeps(binDeps: HashMap<String, BinDeps>): Unit {
-        for ((_, eachModuleDepMap) in binDeps) {
-            for (depName in eachModuleDepMap.packageRequiresSort) {
-                if (!requires.contains(depName)) {
-                    continue
-                }
-                let info = eachModuleDepMap.packageRequires[depName]
-                if (info.isMacroPackage) {
-                    continue
-                }
-                binOptions.add(all: linkPackage(info.libName, info.libPath, isLto), at: 0)
+    for ((_, eachModuleDepMap) in binDeps) {
+        for (depName in eachModuleDepMap.packageRequiresSort) {
+            if (!requires.contains(depName)) {
+                continue
             }
+            let info = eachModuleDepMap.packageRequires[depName]
+            if (info.isMacroPackage) {
+                continue
+            }
+            binOptions.add(all: linkPackage(info.libName, info.libPath, isLto), at: 0)
         }
     }
-
-    appendBinDeps(res.binDeps)
-    appendBinDeps(res.crossBinDeps)
     return binOptions
 }
 
@@ -553,7 +552,7 @@ func getLinkList(res: ModuleResolve, fullName: String, requires: HashSet<String>
     let cLibNameList = HashSet<String>()
     let validCommand = ArrayList<String>()
 
-    validCommand.add(all: appendBinOptionForTest(res, requires, testConfig.isLto))
+    validCommand.add(all: appendBinOptionForTest(res, requires, testConfig.isLto, testConfig.isCrossCompile))
 
     for (r in res.resolves) {
         if (!requires.contains(r.fullName) && r.fullName != fullName) {
@@ -699,6 +698,9 @@ func packageTest(pkgInfo: PkgTestInfo, testConfig: TestConfig, hasProdFiles: Boo
     cmdList.add("--mock=${testConfig.mock}")
     if (testConfig.isCrossCompile) {
         cmdList.add("--target=${crossCompileTarget}")
+    }
+    if (!compatVersion.isEmpty()) {
+        cmdList.add("--compat-version=${compatVersion}")
     }
     if (testConfig.isDebug) {
         cmdList.add("-g")
@@ -861,8 +863,15 @@ func compileAllTests(linkMap: HashMap<PackageFqName, Array<String>>, testPkgsMap
         loadTestIncremental(testConfig)
         let finalTestPkgsMap = HashMap<PackageFqName, PkgDescTest>()
         for ((pkgFqName, pkgDesc) in testPkgsMap) {
-            if (testConfig.rebuildList.contains(pkgDesc.fqname.value) || rebuildTestPkgs(testConfig, pkgDesc.fqname) ||
-                    rebuildPureTestPkgs(testConfig, pkgDesc.srcDir, pkgDesc.fqname)) {
+            var needRebuild = cachedCompatVersion(testConfig) != compatVersion ||
+                testConfig.rebuildList.contains(pkgDesc.fqname.value)
+            if (!needRebuild) {
+                needRebuild = rebuildTestPkgs(testConfig, pkgDesc.fqname)
+            }
+            if (!needRebuild) {
+                needRebuild = rebuildTestSources(testConfig, pkgDesc.srcDir, pkgDesc.fqname)
+            }
+            if (needRebuild) {
                 finalTestPkgsMap.add(pkgDesc.fqname, pkgDesc)
             }
         }
@@ -896,18 +905,19 @@ func rebuildTestPkgs(testConfig: TestConfig, fqname: PackageFqName): Bool {
     }
 }
 
-// Check pure test packages: rebuild if source files are changed or depended packages are changed
-func rebuildPureTestPkgs(testConfig: TestConfig, pkgSrcDir: CJMPSource, pkgName: PackageFqName): Bool {
-    if (!testConfig.testPkgs.contains(pkgName.value)) {
-        return false
-    }
-
+// Check test sources for both mixed and pure test packages.
+func rebuildTestSources(testConfig: TestConfig, pkgSrcDir: CJMPSource, pkgName: PackageFqName): Bool {
     try {
-        if (getFileTimeStamp(pkgSrcDir) != testConfig.incrementalCache[pkgName.value]["fileTimeStamp"]) {
+        if (getTestSourceHash(pkgSrcDir) != testConfig.incrementalCache[pkgName.value]["sourceHash"]) {
             return true
         }
     } catch (e: Exception) {
         return true
+    }
+
+    // Pure test packages are absent from the production build's rebuild list.
+    if (!testConfig.testPkgs.contains(pkgName.value)) {
+        return false
     }
 
     for (require in testConfig.packageDepMap[pkgName.value].requires) {
@@ -919,6 +929,19 @@ func rebuildPureTestPkgs(testConfig: TestConfig, pkgSrcDir: CJMPSource, pkgName:
     return false
 }
 
+// Read the compatibility version recorded in the test incremental cache.
+// Returns an empty string when the cache was produced before the compatibility mode was introduced.
+func cachedCompatVersion(testConfig: TestConfig): String {
+    if (!testConfig.incrementalCache.contains(".compat-version")) {
+        return ""
+    }
+    let info = testConfig.incrementalCache[".compat-version"]
+    if (!info.contains("version")) {
+        return ""
+    }
+    return info["version"]
+}
+
 // Load test incremental cache
 func loadTestIncremental(testConfig: TestConfig): Unit {
     let testCachePath: Path = Path(testConfig.globalConfig.targetDir).join(UNITTEST_BIN).join(INCREMENTAL_CACHE)
@@ -927,7 +950,8 @@ func loadTestIncremental(testConfig: TestConfig): Unit {
     }
 
     // load json file
-    // format: pkgName -> (fileTimeStamp, binTimeStamp)
+    // Package entries contain sourceHash and binTimeStamp.
+    // The .testrunner entry contains fileTimeStamp and binTimeStamp.
     var buf: String = ""
     try {
         buf = String.fromUtf8(File.readFrom(testCachePath))
@@ -942,6 +966,7 @@ func loadTestIncremental(testConfig: TestConfig): Unit {
 
 // Save test incremental cache
 func saveTestIncremental(testConfig: TestConfig, testPkgsMap: HashMap<PackageFqName, PkgDescTest>): Bool {
+    testConfig.incrementalCache.add(".compat-version", HashMap<String, String>([("version", compatVersion)]))
     let testBinPath: Path = Path(testConfig.globalConfig.targetDir).join(UNITTEST_BIN)
     testConfig.incrementalCache.add(".testrunner",
         HashMap<String, String>([
@@ -969,24 +994,21 @@ func saveTestIncremental(testConfig: TestConfig, testPkgsMap: HashMap<PackageFqN
         } else {
             pkgCache.add("binTimeStamp", "")
         }
-        // collect file time stamp
-        pkgCache.add("fileTimeStamp", getFileTimeStamp(pkgDesc.srcDir))
+        pkgCache.add("sourceHash", getTestSourceHash(pkgDesc.srcDir))
         testConfig.incrementalCache.add(pkgDesc.fqname.value, pkgCache)
     }
     let cacheStr = testConfig.incrementalCache.serialize().toJson().toJsonString()
     return createAndWriteFile(testBinPath.join(INCREMENTAL_CACHE).toString(), cacheStr)
 }
 
-// Collect file timestamp for pure test packages
-func getFileTimeStamp(pkgSrcDir: CJMPSource): String {
-    var timeStamp: Int64 = Int64.Min
-    for (fileInfo in pkgSrcDir.files()) {
-        let fileName = fileInfo.path.toString()
-        if (fileName.endsWith("_test.cj")) {
-            timeStamp = max(timeStamp, fileInfo.lastModificationTime.toUnixTimeStamp().toSeconds())
-        }
-    }
-    return timeStamp.toString()
+// Hash the unordered collection of _test.cj modification times, as PackageSource.incHash does for production sources.
+// Include every file's modification time rather than only the maximum; precision depends on FileInfo.
+func getTestSourceHash(pkgSrcDir: CJMPSource): String {
+    let hash = pkgSrcDir.files()
+        .filter { it => it.path.toString().endsWith("_test.cj") }
+        .map { it => it.lastModificationTime } |>
+        unorderedHash
+    return hash.toString()
 }
 
 // Create a unittest directory to store middle files.
@@ -1133,6 +1155,9 @@ class DummyTestFile {
         if (testConfig.isCrossCompile) {
             cmdList.add("--target=${crossCompileTarget}")
         }
+        if (!compatVersion.isEmpty()) {
+            cmdList.add("--compat-version=${compatVersion}")
+        }
 
         let envBuilder = EnvironmentBuilder()
         envBuilder.prepend(LD_PATH, testConfig.globalConfig.ldPath)
@@ -1175,6 +1200,9 @@ main() { testRunnerEntryMain() }"""
             cmdList.add("--coverage")
         }
         cmdList.add(Path(testConfig.globalConfig.targetDir).join(UNITTEST_BIN).join("testrunner.cj").toString())
+        if (!compatVersion.isEmpty()) {
+            cmdList.add("--compat-version=${compatVersion}")
+        }
         cmdList.add(all: ["-o", getOutput(testConfig.globalConfig.targetDir, TestRunner.PKG_FULL_NAME, false)])
 
 
@@ -1219,6 +1247,9 @@ main() { testRunnerEntryMain() }"""
 
     private static func isIncremental(testConfig: TestConfig): Bool {
         try {
+            if (cachedCompatVersion(testConfig) != compatVersion) {
+                return false
+            }
             let binPath: Path = Path(testConfig.globalConfig.targetDir).join(UNITTEST_BIN)
             return (
                 FileInfo(binPath.join("testrunner.cj"))
